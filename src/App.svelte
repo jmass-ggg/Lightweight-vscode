@@ -356,10 +356,10 @@
   }
 
   function closeTab(path: string | null) {
-    if (path) clearAutoSave(path);
     if (activePath === path) flushActiveEditorState();
     const tab = tabs.find((item) => item.path === path);
     if (tab?.dirty && !window.confirm(`Discard unsaved changes in ${tab.name}?`)) return;
+    if (path) clearAutoSave(path);
     const remaining = tabs.filter((item) => item.path !== path);
     tabs = remaining;
     if (activePath === path) activatePath(remaining.at(-1)?.path || null);
@@ -1183,7 +1183,6 @@
         onclick={() => {
           showGitHubPanel = !showGitHubPanel;
           showGitPanel = false;
-          showExplorer = !showGitHubPanel;
           showGitGraph = false;
         }}
       >
@@ -1217,7 +1216,7 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.3" /><path d="M12 2.5v2m0 15v2m9.5-9.5h-2m-15 0h-2m16.2-6.7-1.4 1.4M6.7 17.3l-1.4 1.4m13.4 0-1.4-1.4M6.7 6.7 5.3 5.3" /></svg>
       </button>
     </nav>
-    {#if showExplorer || showGitPanel || showGitHubPanel}
+    {#if showExplorer || showGitPanel}
       <aside class="explorer-pane" style={`width:${explorerWidth}px`}>
         {#if showGitPanel}
           <SourceControl
@@ -1229,18 +1228,6 @@
               if (workspace && status?.branch && workspace.gitBranch !== status.branch) {
                 workspace = { ...workspace, gitBranch: status.branch };
               }
-            }}
-            onError={setError}
-          />
-        {:else if showGitHubPanel}
-          <GitHubPanel
-            {workspace}
-            {gitStatus}
-            onSignIn={signInToGitHub}
-            onNavigateFile={navigateGitHubComment}
-            onOpenTerminal={() => {
-              showBottom = true;
-              bottomTab = 'terminal';
             }}
             onError={setError}
           />
@@ -1295,6 +1282,19 @@
         <GitGraph
           {workspace}
           onBack={() => (showGitGraph = false)}
+          onError={setError}
+        />
+      {:else if showGitHubPanel}
+        <GitHubPanel
+          {workspace}
+          {gitStatus}
+          onSignIn={signInToGitHub}
+          onNavigateFile={navigateGitHubComment}
+          onOpenTerminal={() => {
+            showBottom = true;
+            bottomTab = 'terminal';
+          }}
+          onClose={() => (showGitHubPanel = false)}
           onError={setError}
         />
       {:else}

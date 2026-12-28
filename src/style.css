@@ -426,6 +426,11 @@ kbd { display: inline-block; margin: 0 2px; padding: 1px 4px; border: 1px solid 
 .terminal-add { display: grid; flex: none; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 3px; background: transparent; color: var(--text-muted); font-size: 17px; cursor: pointer; }
 .terminal-add:hover { background: var(--hover); color: var(--text); }
 .terminal-add:disabled { opacity: .4; }
+.terminal-zoom { display: inline-flex; flex: none; align-items: center; gap: 2px; color: var(--text-quiet); font-size: 9px; }
+.terminal-zoom button { height: 23px; min-width: 25px; border: 1px solid transparent; border-radius: 3px; background: transparent; color: var(--text-muted); font-size: 10px; cursor: pointer; }
+.terminal-zoom button:hover:not(:disabled) { border-color: var(--border); background: var(--hover); color: var(--text); }
+.terminal-zoom button:disabled { opacity: .4; cursor: default; }
+.terminal-zoom span { min-width: 28px; text-align: center; }
 .terminal-spacer { flex: 1; }
 .agent-directory { max-width: 100px; overflow: hidden; color: var(--text-quiet); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .agent-conflict-warning { padding: 5px 9px; color: var(--warning); background: color-mix(in srgb, var(--warning) 8%, var(--panel)); font-size: 10px; }

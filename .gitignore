@@ -6,3 +6,38 @@ src-tauri/gen/
 *.log
 .DS_Store
 coverage/
+cat > .gitignore <<'EOF'
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+src-tauri/target/
+target/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+
+# Cache
+.vite/
+.svelte-kit/
+.cache/
+
+# IDE settings
+.vscode/
+.idea/
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Rust generated files
+src-tauri/gen/schemas/
+EOF
