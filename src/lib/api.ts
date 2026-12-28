@@ -7,6 +7,17 @@ import type {
   BuildDiagnostic,
   DirectoryPage,
   FileEntry,
+  GitBranch,
+  GitChangedFile,
+  GitLogPage,
+  GitOperationResult,
+  GitStatus,
+  GitTag,
+  GitHubAccount,
+  GitHubAssignedIssue,
+  GitHubPullDetails,
+  GitHubPullRequest,
+  GitHubRepository,
   LspDiagnosticBatch,
   LspPosition,
   LspRange,
@@ -54,6 +65,81 @@ export const api = {
   pickDirectory: () => call<string | null>('pick_directory'),
   openWorkspace: (path: string) => call<WorkspaceInfo>('open_workspace', { path }),
   workspaceInfo: () => call<WorkspaceInfo | null>('workspace_info'),
+  gitStatus: () => call<GitStatus>('git_status'),
+  gitBranches: () => call<GitBranch[]>('git_branches'),
+  gitTags: () => call<GitTag[]>('git_tags'),
+  gitLogPage: (offset = 0, limit = 100) =>
+    call<GitLogPage>('git_log_page', { offset, limit }),
+  gitChangedFiles: (hash: string) =>
+    call<GitChangedFile[]>('git_changed_files', { hash }),
+  gitCommitDiff: (hash: string, path: string) =>
+    call<string>('git_commit_diff', { hash, path }),
+  gitWorkingDiff: (path: string, staged: boolean) =>
+    call<string>('git_working_diff', { path, staged }),
+  gitStage: (paths: string[]) =>
+    call<GitOperationResult>('git_stage', { paths }),
+  gitUnstage: (paths: string[]) =>
+    call<GitOperationResult>('git_unstage', { paths }),
+  gitCommit: (message: string) =>
+    call<GitOperationResult>('git_commit', { message }),
+  gitCheckoutBranch: (name: string) =>
+    call<GitOperationResult>('git_checkout_branch', { name }),
+  gitCreateBranch: (name: string) =>
+    call<GitOperationResult>('git_create_branch', { name }),
+  gitPush: () => call<GitOperationResult>('git_push'),
+  gitPull: () => call<GitOperationResult>('git_pull'),
+  gitFetch: () => call<GitOperationResult>('git_fetch'),
+  githubAccounts: () => call<GitHubAccount[]>('github_accounts'),
+  githubRepositories: (account: string) =>
+    call<GitHubRepository[]>('github_repositories', { account }),
+  githubPullRequests: (
+    account: string,
+    owner: string,
+    repository: string,
+    state: 'open' | 'closed' | 'all',
+  ) =>
+    call<GitHubPullRequest[]>('github_pull_requests', {
+      account,
+      owner,
+      repository,
+      state,
+    }),
+  githubPullDetails: (
+    account: string,
+    owner: string,
+    repository: string,
+    number: number,
+    headSha: string,
+  ) =>
+    call<GitHubPullDetails>('github_pull_details', {
+      account,
+      owner,
+      repository,
+      number,
+      headSha,
+    }),
+  githubAssignedIssues: (account: string, owner: string, repository: string) =>
+    call<GitHubAssignedIssue[]>('github_assigned_issues', {
+      account,
+      owner,
+      repository,
+    }),
+  githubReplyToReviewComment: (
+    account: string,
+    owner: string,
+    repository: string,
+    number: number,
+    commentId: number,
+    body: string,
+  ) =>
+    call<void>('github_reply_to_review_comment', {
+      account,
+      owner,
+      repository,
+      number,
+      commentId,
+      body,
+    }),
   listDirectory: (
     path: string,
     offset = 0,
@@ -104,14 +190,12 @@ export const api = {
     path: string,
     version: number,
     changes: LspTextChange[],
-    fullText: string,
   ) =>
     call<void>('lsp_change_document', {
       language,
       path,
       version,
       changes,
-      fullText,
     }),
   lspCloseDocument: (language: string, path: string) =>
     call<void>('lsp_close_document', { language, path }),

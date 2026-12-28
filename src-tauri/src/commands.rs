@@ -2,6 +2,8 @@ use crate::{
     agent::{AgentAvailability, AgentCatalog, AgentKind},
     errors::{AppError, AppResult},
     filesystem::{self, DirectoryPage, FileEntry},
+    git::{self, GitBranch, GitChangedFile, GitLogPage, GitOperationResult, GitStatus, GitTag},
+    github::{self, GitHubAccount, GitHubManager, GitHubRepository},
     lsp::{LspManager, LspRange, LspServerStatus, LspTextChange},
     metrics::{self, MetricsSnapshot},
     process::RunManager,
@@ -77,6 +79,214 @@ pub fn open_workspace(
 #[tauri::command]
 pub fn workspace_info(workspace: State<'_, WorkspaceManager>) -> AppResult<Option<WorkspaceInfo>> {
     workspace.current_info()
+}
+
+async fn run_git_task<T, F>(workspace: State<'_, WorkspaceManager>, task: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(PathBuf) -> AppResult<T> + Send + 'static,
+{
+    let root = workspace.root()?;
+    tauri::async_runtime::spawn_blocking(move || task(root))
+        .await
+        .map_err(|error| AppError::new("GIT_TASK_ERROR", error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn git_status(workspace: State<'_, WorkspaceManager>) -> AppResult<GitStatus> {
+    run_git_task(workspace, |root| git::status(&root)).await
+}
+
+#[tauri::command]
+pub async fn git_branches(workspace: State<'_, WorkspaceManager>) -> AppResult<Vec<GitBranch>> {
+    run_git_task(workspace, |root| git::branches(&root)).await
+}
+
+#[tauri::command]
+pub async fn git_tags(workspace: State<'_, WorkspaceManager>) -> AppResult<Vec<GitTag>> {
+    run_git_task(workspace, |root| git::tags(&root)).await
+}
+
+#[tauri::command]
+pub async fn git_log_page(
+    workspace: State<'_, WorkspaceManager>,
+    offset: usize,
+    limit: usize,
+) -> AppResult<GitLogPage> {
+    run_git_task(workspace, move |root| git::log_page(&root, offset, limit)).await
+}
+
+#[tauri::command]
+pub async fn git_changed_files(
+    workspace: State<'_, WorkspaceManager>,
+    hash: String,
+) -> AppResult<Vec<GitChangedFile>> {
+    run_git_task(workspace, move |root| git::changed_files(&root, &hash)).await
+}
+
+#[tauri::command]
+pub async fn git_commit_diff(
+    workspace: State<'_, WorkspaceManager>,
+    hash: String,
+    path: String,
+) -> AppResult<String> {
+    run_git_task(workspace, move |root| git::commit_diff(&root, &hash, &path)).await
+}
+
+#[tauri::command]
+pub async fn git_working_diff(
+    workspace: State<'_, WorkspaceManager>,
+    path: String,
+    staged: bool,
+) -> AppResult<String> {
+    run_git_task(workspace, move |root| {
+        git::working_diff(&root, &path, staged)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn git_stage(
+    workspace: State<'_, WorkspaceManager>,
+    paths: Vec<String>,
+) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, move |root| git::stage(&root, &paths)).await
+}
+
+#[tauri::command]
+pub async fn git_unstage(
+    workspace: State<'_, WorkspaceManager>,
+    paths: Vec<String>,
+) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, move |root| git::unstage(&root, &paths)).await
+}
+
+#[tauri::command]
+pub async fn git_commit(
+    workspace: State<'_, WorkspaceManager>,
+    message: String,
+) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, move |root| git::commit(&root, &message)).await
+}
+
+#[tauri::command]
+pub async fn git_checkout_branch(
+    workspace: State<'_, WorkspaceManager>,
+    name: String,
+) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, move |root| git::checkout_branch(&root, &name)).await
+}
+
+#[tauri::command]
+pub async fn git_create_branch(
+    workspace: State<'_, WorkspaceManager>,
+    name: String,
+) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, move |root| git::create_branch(&root, &name)).await
+}
+
+#[tauri::command]
+pub async fn git_push(workspace: State<'_, WorkspaceManager>) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, |root| git::push(&root)).await
+}
+
+#[tauri::command]
+pub async fn git_pull(workspace: State<'_, WorkspaceManager>) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, |root| git::pull(&root)).await
+}
+
+#[tauri::command]
+pub async fn git_fetch(workspace: State<'_, WorkspaceManager>) -> AppResult<GitOperationResult> {
+    run_git_task(workspace, |root| git::fetch(&root)).await
+}
+
+async fn run_github_task<T, F>(task: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|error| AppError::new("GITHUB_TASK_ERROR", error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn github_accounts() -> AppResult<Vec<GitHubAccount>> {
+    run_github_task(github::accounts).await
+}
+
+#[tauri::command]
+pub async fn github_repositories(
+    manager: State<'_, GitHubManager>,
+    account: String,
+) -> AppResult<Vec<GitHubRepository>> {
+    let manager = manager.inner().clone();
+    run_github_task(move || github::repositories(&account, &manager)).await
+}
+
+#[tauri::command]
+pub async fn github_pull_requests(
+    manager: State<'_, GitHubManager>,
+    account: String,
+    owner: String,
+    repository: String,
+    state: String,
+) -> AppResult<Vec<Value>> {
+    let manager = manager.inner().clone();
+    run_github_task(move || github::pull_requests(&account, &owner, &repository, &state, &manager))
+        .await
+}
+
+#[tauri::command]
+pub async fn github_pull_details(
+    manager: State<'_, GitHubManager>,
+    account: String,
+    owner: String,
+    repository: String,
+    number: u64,
+    head_sha: String,
+) -> AppResult<Value> {
+    let manager = manager.inner().clone();
+    run_github_task(move || {
+        github::pull_details(&account, &owner, &repository, number, &head_sha, &manager)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn github_assigned_issues(
+    manager: State<'_, GitHubManager>,
+    account: String,
+    owner: String,
+    repository: String,
+) -> AppResult<Vec<Value>> {
+    let manager = manager.inner().clone();
+    run_github_task(move || github::assigned_issues(&account, &owner, &repository, &manager)).await
+}
+
+#[tauri::command]
+pub async fn github_reply_to_review_comment(
+    manager: State<'_, GitHubManager>,
+    account: String,
+    owner: String,
+    repository: String,
+    number: u64,
+    comment_id: u64,
+    body: String,
+) -> AppResult<()> {
+    let manager = manager.inner().clone();
+    run_github_task(move || {
+        github::reply_to_review_comment(
+            &account,
+            &owner,
+            &repository,
+            number,
+            comment_id,
+            &body,
+            &manager,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -250,16 +460,8 @@ pub fn lsp_change_document(
     path: String,
     version: i64,
     changes: Vec<LspTextChange>,
-    full_text: String,
 ) -> AppResult<()> {
-    lsp.change_document(
-        &workspace,
-        &language,
-        Path::new(&path),
-        version,
-        changes,
-        full_text,
-    )
+    lsp.change_document(&workspace, &language, Path::new(&path), version, changes)
 }
 
 #[tauri::command]

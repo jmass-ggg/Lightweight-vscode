@@ -28,6 +28,12 @@ pub struct Settings {
     pub theme: String,
     #[serde(default = "default_font_size")]
     pub font_size: u8,
+    #[serde(default)]
+    pub auto_save: bool,
+    #[serde(default = "default_terminal_font_size")]
+    pub terminal_font_size: u8,
+    #[serde(default = "default_agent_font_size")]
+    pub agent_font_size: u8,
     #[serde(default = "default_explorer_width")]
     pub explorer_width: u16,
     #[serde(default = "default_agent_width")]
@@ -56,6 +62,14 @@ fn default_font_size() -> u8 {
     14
 }
 
+fn default_terminal_font_size() -> u8 {
+    12
+}
+
+fn default_agent_font_size() -> u8 {
+    12
+}
+
 fn default_explorer_width() -> u16 {
     250
 }
@@ -77,6 +91,9 @@ impl Default for Settings {
         Self {
             theme: default_theme(),
             font_size: default_font_size(),
+            auto_save: false,
+            terminal_font_size: default_terminal_font_size(),
+            agent_font_size: default_agent_font_size(),
             explorer_width: default_explorer_width(),
             agent_width: default_agent_width(),
             bottom_height: default_bottom_height(),
@@ -102,6 +119,14 @@ impl Settings {
             return Err(AppError::new(
                 "INVALID_SETTINGS",
                 "Editor font size must be between 9 and 32 pixels.",
+            ));
+        }
+        if !(8..=32).contains(&self.terminal_font_size)
+            || !(8..=32).contains(&self.agent_font_size)
+        {
+            return Err(AppError::new(
+                "INVALID_SETTINGS",
+                "Terminal and agent font sizes must be between 8 and 32 pixels.",
             ));
         }
         if !(160..=480).contains(&self.explorer_width)
@@ -206,5 +231,14 @@ mod tests {
             ..Settings::default()
         };
         assert!(invalid_command.validate().is_err());
+    }
+
+    #[test]
+    fn older_settings_default_to_autosave_off_and_readable_terminal_sizes() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+
+        assert!(!settings.auto_save);
+        assert_eq!(settings.terminal_font_size, 12);
+        assert_eq!(settings.agent_font_size, 12);
     }
 }

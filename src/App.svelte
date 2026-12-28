@@ -4,6 +4,7 @@
   import { api, onLspDiagnostics, onRunExit, onRunOutput, onWorkspaceChanged } from './lib/api';
   import { languageForPath } from './lib/languages';
   import { updateTabContent } from './lib/editor-state';
+  import { fontZoomAction } from './lib/shortcuts';
   import {
     CompilerDiagnosticStream,
     mapBuildDiagnostic,
@@ -17,6 +18,7 @@
     AppSettings,
     CursorPosition,
     EditorTab,
+    GitStatus,
     LspDiagnosticBatch,
     ProblemItem,
     ProcessMetrics,
@@ -30,6 +32,9 @@
   import CodeEditor from './lib/components/CodeEditor.svelte';
   import ProblemsPanel from './lib/components/ProblemsPanel.svelte';
   import TerminalView from './lib/components/TerminalView.svelte';
+  import SourceControl from './lib/components/SourceControl.svelte';
+  import GitGraph from './lib/components/GitGraph.svelte';
+  import GitHubPanel from './lib/components/GitHubPanel.svelte';
 
   let workspace = $state<WorkspaceInfo | null>(null);
   let tabs = $state<EditorTab[]>([]);
@@ -38,6 +43,9 @@
   let settings = $state<AppSettings>({
     theme: 'dark',
     fontSize: 14,
+    autoSave: false,
+    terminalFontSize: 12,
+    agentFontSize: 12,
     explorerWidth: 250,
     agentWidth: 400,
     bottomHeight: 250,
@@ -49,6 +57,11 @@
     lspIdleSeconds: 600,
   });
   let showExplorer = $state(true);
+  let showGitPanel = $state(false);
+  let showGitHubPanel = $state(false);
+  let showGitGraph = $state(false);
+  let gitRefreshKey = $state(0);
+  let gitStatus = $state<GitStatus | null>(null);
   let showAgents = $state(true);
   let showBottom = $state(false);
   let bottomTab = $state<'terminal' | 'problems' | 'output'>('terminal');
@@ -71,7 +84,9 @@
   let runId = $state('');
   let running = $state(false);
   let startingRun = $state(false);
-  let pendingRunEvents = $state<RunOutputEvent[]>([]);
+  let pendingRunEvents: RunOutputEvent[] = [];
+  let queuedRunOutput: RunOutputEvent[] = [];
+  let runOutputTimer: ReturnType<typeof setTimeout> | undefined;
   let compilerStreams = new Map<string, CompilerDiagnosticStream>();
   let metrics = $state<ProcessMetrics | null>(null);
   let agentAvailability = $state<AgentAvailability[]>([]);
@@ -87,10 +102,14 @@
     hint: '',
   });
   let diagnosticsByPath = new SvelteMap<string, LspDiagnosticBatch>();
+  const pendingLspDiagnostics = new Map<string, LspDiagnosticBatch>();
+  let lspDiagnosticTimer: ReturnType<typeof setTimeout> | undefined;
   let quickFixProblem = $state<ProblemItem | null>(null);
   let quickFixActions = $state<unknown[]>([]);
   let editorRef = $state<CodeEditor | null>(null);
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  let fontSizeSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let unlisteners: UnlistenFn[] = [];
   let workspaceListener: UnlistenFn | undefined;
   let menuOpen = $state(false);
@@ -132,10 +151,69 @@
     setNotice(message);
   }
 
+  function markTabDirty(path: string | null) {
+    const index = tabs.findIndex((tab) => tab.path === path);
+    if (index < 0) return;
+    scheduleAutoSave(path);
+    if (!tabs[index].dirty) {
+      tabs = tabs.map((tab, tabIndex) =>
+        tabIndex === index ? { ...tab, dirty: true } : tab,
+      );
+    }
+  }
+
+  const autoSaveDelayMs = 900;
+
+  function clearAutoSave(path?: string) {
+    if (path !== undefined) {
+      const timer = autoSaveTimers.get(path);
+      if (timer) clearTimeout(timer);
+      autoSaveTimers.delete(path);
+      return;
+    }
+    for (const timer of autoSaveTimers.values()) clearTimeout(timer);
+    autoSaveTimers.clear();
+  }
+
+  function scheduleAutoSave(path: string | null) {
+    if (!settings.autoSave || !path) return;
+    clearAutoSave(path);
+    const timer = setTimeout(() => {
+      autoSaveTimers.delete(path);
+      const tab = tabs.find((item) => item.path === path);
+      if (!settings.autoSave || !tab?.dirty) return;
+      if (saveInProgress) {
+        scheduleAutoSave(path);
+        return;
+      }
+      void saveTab(tab, false, true);
+    }, autoSaveDelayMs);
+    autoSaveTimers.set(path, timer);
+  }
+
+  function flushActiveEditorState() {
+    const snapshot = editorRef?.flushDocument();
+    if (!snapshot) return null;
+    const index = tabs.findIndex((tab) => tab.path === snapshot.path);
+    if (index >= 0 && tabs[index].cursor !== snapshot.cursor) {
+      tabs = tabs.map((tab, tabIndex) =>
+        tabIndex === index ? { ...tab, cursor: snapshot.cursor } : tab,
+      );
+    }
+    return snapshot;
+  }
+
+  function activatePath(path: string | null) {
+    if (path !== activePath) flushActiveEditorState();
+    activePath = path;
+  }
+
   async function loadWorkspace(path: string) {
     try {
       workspace = await api.openWorkspace(path);
       agentCwd = workspace.root;
+      gitRefreshKey += 1;
+      showGitGraph = false;
       showBottom = false;
       setNotice(`Opened ${workspace.root}`);
     } catch (error) {
@@ -156,7 +234,7 @@
     const generation = ++fileOpenGeneration;
     const existing = tabs.find((tab) => tab.path === path);
     if (existing) {
-      activePath = path;
+      activatePath(path);
       return;
     }
     try {
@@ -174,7 +252,7 @@
         externalChange: false,
       };
       if (!tabs.some((item) => item.path === path)) tabs = [...tabs, tab];
-      if (generation === fileOpenGeneration) activePath = path;
+      if (generation === fileOpenGeneration) activatePath(path);
       diagnosticsByPath.set(path, diagnosticsByPath.get(path) || { path, language: language.toLowerCase(), version: null, diagnostics: [] });
     } catch (error) {
       setError(error instanceof Error ? error.message : `Could not open ${path}.`);
@@ -186,16 +264,22 @@
   }
 
   function updateCursor(path: string | null, offset: number, position: CursorPosition) {
-    if (path) {
-      tabs = tabs.map((tab) => (tab.path === path ? { ...tab, cursor: offset } : tab));
-    }
-    cursor = position;
+    void path;
+    void offset;
+    if (cursor.line !== position.line || cursor.column !== position.column) cursor = position;
   }
 
-  async function saveTab(tab: EditorTab | null, saveAs = false) {
-    if (!tab || saveInProgress) return;
+  async function saveTab(tab: EditorTab | null, saveAs = false, automatic = false) {
+    if (!tab) return;
+    if (saveInProgress) {
+      if (automatic && tab.dirty) scheduleAutoSave(tab.path);
+      return;
+    }
+    if (tab.path) clearAutoSave(tab.path);
     saveInProgress = true;
-    const contentToSave = tab.content;
+    const currentDocument = tab.path === activePath ? editorRef?.flushDocument() : null;
+    const contentToSave =
+      currentDocument?.path === tab.path ? currentDocument.content : tab.content;
     try {
       if (saveAs || !tab.path) {
         const path = await api.saveFileAs(tab.name, contentToSave);
@@ -211,12 +295,20 @@
               }
             : item,
         );
-        activePath = path;
+        activatePath(path);
       } else {
         const latest = tabs.find((item) => item.path === tab.path);
         if (!latest) return;
         const diskContent = await api.readFile(tab.path);
+        if (automatic && !settings.autoSave) return;
         if (diskContent !== latest.savedContent && diskContent !== contentToSave) {
+          if (automatic) {
+            tabs = tabs.map((item) =>
+              item.path === tab.path ? { ...item, externalChange: true } : item,
+            );
+            setNotice(`Auto-save paused for ${tab.name}: the file changed outside Lumen.`);
+            return;
+          }
           const overwrite = window.confirm(
             `${tab.name} changed on disk after it was opened. Overwrite the disk version with your editor contents?`,
           );
@@ -238,7 +330,7 @@
               }
             : item,
         );
-        setNotice(`Saved ${savedPath.split(/[\\/]/).at(-1)}`);
+        if (!automatic) setNotice(`Saved ${savedPath.split(/[\\/]/).at(-1)}`);
       }
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
@@ -264,11 +356,13 @@
   }
 
   function closeTab(path: string | null) {
+    if (path) clearAutoSave(path);
+    if (activePath === path) flushActiveEditorState();
     const tab = tabs.find((item) => item.path === path);
     if (tab?.dirty && !window.confirm(`Discard unsaved changes in ${tab.name}?`)) return;
     const remaining = tabs.filter((item) => item.path !== path);
     tabs = remaining;
-    if (activePath === path) activePath = remaining.at(-1)?.path || null;
+    if (activePath === path) activatePath(remaining.at(-1)?.path || null);
     if (tab?.path) {
       diagnosticsByPath.delete(tab.path);
       problems = problems.filter((problem) => problem.path !== tab.path);
@@ -283,12 +377,12 @@
     if (!tabs.length) return;
     const index = tabs.findIndex((tab) => tab.path === activePath);
     const next = (index + direction + tabs.length) % tabs.length;
-    activePath = tabs[next].path;
+    activatePath(tabs[next].path);
   }
 
   function createUntitled() {
     if (tabs.some((tab) => tab.path === null)) {
-      activePath = null;
+      activatePath(null);
       void tick().then(() => editorRef?.focusEditor());
       return;
     }
@@ -304,7 +398,7 @@
       externalChange: false,
     };
     tabs = [...tabs, tab];
-    activePath = null;
+    activatePath(null);
     void tick().then(() => editorRef?.focusEditor());
   }
 
@@ -335,40 +429,86 @@
   function applyLspBatch(batch: LspDiagnosticBatch) {
     if (!tabs.some((tab) => tab.path === batch.path)) return;
     const current = diagnosticsByPath.get(batch.path);
-    if (current && current.version !== null && batch.version !== null && batch.version < current.version) return;
-    diagnosticsByPath.set(batch.path, batch);
-    const items = batch.diagnostics.map((diagnostic) =>
-      mapLspDiagnostic(batch.path, batch.language, diagnostic, batch.version),
-    );
-    problems = replaceProblemsForPath(
-      problems,
-      batch.path,
-      items,
-      (item) => item.origin === 'lsp',
-    );
+    const pending = pendingLspDiagnostics.get(batch.path);
+    const latestVersion = pending?.version ?? current?.version;
+    if (
+      latestVersion !== null &&
+      latestVersion !== undefined &&
+      batch.version !== null &&
+      batch.version < latestVersion
+    ) return;
+    pendingLspDiagnostics.set(batch.path, batch);
+    if (!lspDiagnosticTimer) {
+      lspDiagnosticTimer = setTimeout(flushLspDiagnostics, 48);
+    }
+  }
+
+  function flushLspDiagnostics() {
+    lspDiagnosticTimer = undefined;
+    if (!pendingLspDiagnostics.size) return;
+    const batches = [...pendingLspDiagnostics.values()];
+    pendingLspDiagnostics.clear();
+    let nextProblems = problems;
+    for (const batch of batches) {
+      if (!tabs.some((tab) => tab.path === batch.path)) continue;
+      const current = diagnosticsByPath.get(batch.path);
+      if (
+        current?.version !== null &&
+        current?.version !== undefined &&
+        batch.version !== null &&
+        batch.version < current.version
+      ) continue;
+      diagnosticsByPath.set(batch.path, batch);
+      const items = batch.diagnostics.map((diagnostic) =>
+        mapLspDiagnostic(batch.path, batch.language, diagnostic, batch.version),
+      );
+      nextProblems = replaceProblemsForPath(
+        nextProblems,
+        batch.path,
+        items,
+        (item) => item.origin === 'lsp',
+      );
+    }
+    if (nextProblems !== problems) problems = nextProblems;
   }
 
   function receiveRunOutput(event: RunOutputEvent) {
     if (!runId) {
       if (startingRun) {
-        pendingRunEvents = [...pendingRunEvents, event].slice(-256);
+        pendingRunEvents.push(event);
+        if (pendingRunEvents.length > 256) pendingRunEvents.splice(0, pendingRunEvents.length - 256);
       }
       return;
     }
     if (event.runId !== runId) return;
-    compilerOutput(event);
+    queuedRunOutput.push(event);
+    if (!runOutputTimer) runOutputTimer = setTimeout(flushRunOutput, 16);
   }
 
-  function compilerOutput(event: RunOutputEvent) {
-    output += event.data;
-    if (output.length > 500_000) output = output.slice(-500_000);
-    const key = `${event.runId}\0${event.stage}\0${event.stream}`;
-    let stream = compilerStreams.get(key);
-    if (!stream) {
-      stream = new CompilerDiagnosticStream(event.stage);
-      compilerStreams.set(key, stream);
+  function flushRunOutput() {
+    runOutputTimer = undefined;
+    if (!queuedRunOutput.length) return;
+    const events = queuedRunOutput;
+    queuedRunOutput = [];
+    const outputChunks: string[] = [];
+    const mappedProblems: ProblemItem[] = [];
+    for (const event of events) {
+      outputChunks.push(event.data);
+      const key = `${event.runId}\0${event.stage}\0${event.stream}`;
+      let stream = compilerStreams.get(key);
+      if (!stream) {
+        stream = new CompilerDiagnosticStream(event.stage);
+        compilerStreams.set(key, stream);
+      }
+      mappedProblems.push(...stream.push(event.data).flatMap((item) => {
+        const path = resolveDiagnosticPath(item.path, workspace?.root || '');
+        if (!path) return [];
+        return [mapBuildDiagnostic(path, item.line, item.column, item.severity, item.message, item.source)];
+      }));
     }
-    addCompilerProblems(stream.push(event.data));
+    const text = outputChunks.join('');
+    output = (output + text).slice(-500_000);
+    if (mappedProblems.length) problems = mergeProblems(problems, mappedProblems);
   }
 
   function addCompilerProblems(parsed: ReturnType<CompilerDiagnosticStream['push']>) {
@@ -418,6 +558,9 @@
     problems = problems.filter((item) => item.origin !== 'compiler');
     compilerStreams = new Map();
     pendingRunEvents = [];
+    queuedRunOutput = [];
+    if (runOutputTimer) clearTimeout(runOutputTimer);
+    runOutputTimer = undefined;
     startingRun = true;
     running = true;
     try {
@@ -426,13 +569,17 @@
       const queued = pendingRunEvents;
       pendingRunEvents = [];
       for (const event of queued) {
-        if (event.runId === runId) compilerOutput(event);
+        if (event.runId === runId) queuedRunOutput.push(event);
       }
+      if (queuedRunOutput.length && !runOutputTimer) runOutputTimer = setTimeout(flushRunOutput, 16);
       setNotice('Build and run started.');
     } catch (error) {
       startingRun = false;
       running = false;
       pendingRunEvents = [];
+      queuedRunOutput = [];
+      if (runOutputTimer) clearTimeout(runOutputTimer);
+      runOutputTimer = undefined;
       setError(error instanceof Error ? error.message : 'Could not start the program.');
     }
   }
@@ -456,17 +603,16 @@
   ) {
     if (!tabs.some((tab) => tab.path === path)) {
       await openFile(path);
-    } else {
-      activePath = path;
     }
     if (!tabs.some((tab) => tab.path === path)) return;
-    activePath = path;
+    activatePath(path);
     await tick();
     await editorRef?.navigateTo(line, column, endLine, endColumn);
     activeQuickPanel = 'terminal';
   }
 
   async function fixWithAi(problem: ProblemItem) {
+    if (activePath === problem.path) flushActiveEditorState();
     if (!agentAvailability.length) {
       try {
         agentAvailability = await api.availableAgents();
@@ -517,7 +663,7 @@
   async function quickFix(problem: ProblemItem) {
     if (activePath !== problem.path) await openFile(problem.path);
     if (!tabs.some((tab) => tab.path === problem.path)) return;
-    activePath = problem.path;
+    activatePath(problem.path);
     await tick();
     quickFixProblem = problem;
     quickFixActions = [];
@@ -582,13 +728,95 @@
     }
   }
 
+  function changeFontSize(amount: number) {
+    const fontSize = Math.max(9, Math.min(32, settings.fontSize + amount));
+    if (fontSize === settings.fontSize) return;
+    settings = { ...settings, fontSize };
+    if (fontSizeSaveTimer) clearTimeout(fontSizeSaveTimer);
+    fontSizeSaveTimer = setTimeout(() => {
+      fontSizeSaveTimer = undefined;
+      void persistSettings();
+    }, 180);
+  }
+
+  function changePanelFontSize(group: 'terminal' | 'agents', amount: number) {
+    const key = group === 'terminal' ? 'terminalFontSize' : 'agentFontSize';
+    const fontSize = Math.max(8, Math.min(32, settings[key] + amount));
+    if (fontSize === settings[key]) return;
+    settings = { ...settings, [key]: fontSize };
+    if (fontSizeSaveTimer) clearTimeout(fontSizeSaveTimer);
+    fontSizeSaveTimer = setTimeout(() => {
+      fontSizeSaveTimer = undefined;
+      void persistSettings();
+    }, 180);
+  }
+
+  async function toggleAutoSave() {
+    const autoSave = !settings.autoSave;
+    settings = { ...settings, autoSave };
+    if (autoSave) {
+      for (const tab of tabs) {
+        if (tab.dirty && tab.path) scheduleAutoSave(tab.path);
+      }
+    } else {
+      clearAutoSave();
+    }
+    await persistSettings();
+  }
+
+  async function signInToGitHub() {
+    try {
+      const session = await api.startGroupedShell(workspace?.root || null, 'terminal', 100, 30);
+      showBottom = true;
+      bottomTab = 'terminal';
+      await tick();
+      await api.terminalWrite(session.id, 'gh auth login --hostname github.com --web\n');
+      setNotice('Complete GitHub sign-in in the Terminal panel, then refresh accounts.');
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not start GitHub sign-in.');
+    }
+  }
+
+  async function navigateGitHubComment(path: string, line: number, column = 1) {
+    if (!workspace || path.startsWith('/') || path.startsWith('\\')) return;
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    if (parts.some((part) => part === '.' || part === '..')) return;
+    const separator = workspace.root.includes('\\') ? '\\' : '/';
+    const root = workspace.root.replace(/[\\/]+$/, '');
+    await navigateProblem(
+      `${root}${separator}${parts.join(separator)}`,
+      Math.max(1, line),
+      Math.max(1, column),
+    );
+  }
+
   function beginResize(kind: 'explorer' | 'agents' | 'bottom', event: PointerEvent) {
     event.preventDefault();
     dragging = kind;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startExplorerWidth = explorerWidth;
+    const startAgentWidth = agentWidth;
+    const startBottomHeight = bottomHeight;
     const onMove = (move: PointerEvent) => {
-      if (dragging === 'explorer') explorerWidth = Math.max(180, Math.min(420, move.clientX));
-      if (dragging === 'agents') agentWidth = Math.max(300, Math.min(700, window.innerWidth - move.clientX));
-      if (dragging === 'bottom') bottomHeight = Math.max(150, Math.min(600, window.innerHeight - move.clientY));
+      if (dragging === 'explorer') {
+        explorerWidth = Math.max(
+          180,
+          Math.min(420, startExplorerWidth + move.clientX - startX),
+        );
+      }
+      if (dragging === 'agents') {
+        agentWidth = Math.max(
+          300,
+          Math.min(700, startAgentWidth - move.clientX + startX),
+        );
+      }
+      if (dragging === 'bottom') {
+        bottomHeight = Math.max(
+          150,
+          Math.min(600, startBottomHeight - move.clientY + startY),
+        );
+      }
     };
     const onUp = () => {
       dragging = null;
@@ -631,6 +859,11 @@
       { name: 'File: Save All', run: () => void saveAll() },
       { name: 'File: New File', run: createUntitled },
       { name: 'View: Toggle Explorer', run: () => (showExplorer = !showExplorer) },
+      { name: 'View: Toggle Source Control', run: () => {
+        showGitPanel = !showGitPanel;
+        showExplorer = !showGitPanel;
+      } },
+      { name: 'View: Git Graph', run: () => (showGitGraph = true) },
       { name: 'View: Toggle AI Agents', run: () => (showAgents = !showAgents) },
       { name: 'View: Toggle Terminal', run: () => (showBottom = !showBottom) },
       { name: 'Run: Build and Run', run: () => void runActive() },
@@ -638,6 +871,7 @@
       { name: 'Editor: Find', run: () => (findRequest += 1) },
       { name: 'Editor: Replace', run: () => (replaceRequest += 1) },
       { name: 'Settings: Toggle Theme', run: () => void toggleTheme() },
+      { name: `Settings: Turn Auto Save ${settings.autoSave ? 'Off' : 'On'}`, run: () => void toggleAutoSave() },
     ];
     commandOpen = true;
     paletteQuery = '';
@@ -650,6 +884,20 @@
   }
 
   function handleGlobalKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement | null;
+    const fontZoom = fontZoomAction(event);
+    if (fontZoom) {
+      event.preventDefault();
+      const delta = fontZoom === 'increase-font' ? 1 : -1;
+      if (target?.closest('.agents-pane')) {
+        changePanelFontSize('agents', delta);
+      } else if (target?.closest('.bottom-pane .terminal-view')) {
+        changePanelFontSize('terminal', delta);
+      } else {
+        changeFontSize(delta);
+      }
+      return;
+    }
     if (event.key === 'Escape') {
       searchOpen = false;
       commandOpen = false;
@@ -657,7 +905,6 @@
       return;
     }
     if (event.ctrlKey && event.key === ' ' && activeTab) return;
-    const target = event.target as HTMLElement | null;
     const inTerminal = Boolean(target?.closest('.xterm'));
     const inEditor = Boolean(target?.closest('.cm-editor'));
     const toggleTerminal = event.ctrlKey && event.key.toLowerCase() === 'j';
@@ -762,11 +1009,22 @@
     if (tabs.length === 0) createUntitled();
     void loadSettings();
     void refreshMetrics();
+    if (import.meta.env.DEV) {
+      const developmentQuery = new URLSearchParams(window.location.search);
+      const developmentWorkspace = developmentQuery.get('workspace');
+      if (developmentWorkspace) void loadWorkspace(developmentWorkspace);
+      if (developmentQuery.get('view') === 'git-graph') showGitGraph = true;
+      if (developmentQuery.get('view') === 'source-control') {
+        showGitPanel = true;
+        showExplorer = false;
+      }
+    }
     const interval = window.setInterval(() => void refreshMetrics(), 15_000);
     void api.workspaceInfo().then((info) => {
       if (info) {
         workspace = info;
         agentCwd = info.root;
+        gitRefreshKey += 1;
       }
     }).catch(() => {});
     void api.availableAgents().then((items) => (agentAvailability = items)).catch(() => {});
@@ -774,6 +1032,9 @@
     void onRunOutput(receiveRunOutput).then((unlisten) => unlisteners.push(unlisten));
     void onRunExit((event) => {
       if (event.runId !== runId) return;
+      if (runOutputTimer) clearTimeout(runOutputTimer);
+      runOutputTimer = undefined;
+      flushRunOutput();
       flushCompilerDiagnostics(event.runId);
       running = false;
       startingRun = false;
@@ -781,6 +1042,7 @@
       setNotice(`Program exited with code ${event.exitCode}${event.cancelled ? ' (stopped)' : ''}.`);
     }).then((unlisten) => unlisteners.push(unlisten));
     void onWorkspaceChanged((paths) => {
+      if (paths.length) gitRefreshKey += 1;
       for (const path of paths) {
         const tab = tabs.find((item) => item.path === path);
         if (!tab) continue;
@@ -815,7 +1077,11 @@
 
   onDestroy(() => {
     for (const unlisten of unlisteners) unlisten();
+    clearAutoSave();
     if (statusTimer) clearTimeout(statusTimer);
+    if (fontSizeSaveTimer) clearTimeout(fontSizeSaveTimer);
+    if (runOutputTimer) clearTimeout(runOutputTimer);
+    if (lspDiagnosticTimer) clearTimeout(lspDiagnosticTimer);
   });
 
   $effect(() => {
@@ -847,6 +1113,11 @@
             <button onclick={createUntitled}>New File</button>
             <button onclick={() => void saveActive()}>Save</button>
             <button onclick={() => void saveTab(activeTab, true)}>Save As…</button>
+            <button
+              role="menuitemcheckbox"
+              aria-checked={settings.autoSave}
+              onclick={() => void toggleAutoSave()}
+            >Auto Save after 0.9 s {settings.autoSave ? '✓' : '○'}</button>
           </div>
         {/if}
       </div>
@@ -869,7 +1140,15 @@
         title="Explorer"
         aria-label="Explorer"
         aria-pressed={showExplorer}
-        onclick={() => (showExplorer = !showExplorer)}
+        onclick={() => {
+          if (showGitPanel || showGitHubPanel) {
+            showGitPanel = false;
+            showGitHubPanel = false;
+            showExplorer = true;
+          } else {
+            showExplorer = !showExplorer;
+          }
+        }}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5h6l2 2h8v11H4z" /><path d="M4 8h16" /></svg>
       </button>
@@ -883,12 +1162,32 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" /><path d="m15.5 15.5 4 4" /></svg>
       </button>
       <button
-        class="activity-item unavailable"
-        title="Source control actions are not implemented yet"
-        aria-label="Source control actions not implemented"
-        disabled
+        class={{ 'activity-item': true, active: showGitPanel }}
+        title="Source Control"
+        aria-label="Source Control"
+        aria-pressed={showGitPanel}
+        onclick={() => {
+          showGitPanel = !showGitPanel;
+          showGitHubPanel = false;
+          showExplorer = !showGitPanel;
+          showGitGraph = false;
+        }}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2" /><circle cx="18" cy="18" r="2" /><circle cx="18" cy="6" r="2" /><path d="M8 6h4a6 6 0 0 1 6 6v4" /></svg>
+      </button>
+      <button
+        class={{ 'activity-item': true, active: showGitHubPanel }}
+        title="GitHub"
+        aria-label="GitHub"
+        aria-pressed={showGitHubPanel}
+        onclick={() => {
+          showGitHubPanel = !showGitHubPanel;
+          showGitPanel = false;
+          showExplorer = !showGitHubPanel;
+          showGitGraph = false;
+        }}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.4a9.6 9.6 0 0 0-3 18.72c.48.09.65-.21.65-.46v-1.7c-2.65.58-3.21-1.13-3.21-1.13-.44-1.1-1.07-1.39-1.07-1.39-.87-.6.07-.59.07-.59.96.07 1.46.98 1.46.98.86 1.46 2.24 1.04 2.79.8.09-.63.34-1.04.61-1.28-2.12-.24-4.35-1.06-4.35-4.72 0-1.04.37-1.89.98-2.56-.1-.24-.43-1.21.09-2.52 0 0 .8-.26 2.64.98a9.2 9.2 0 0 1 4.8 0c1.83-1.24 2.63-.98 2.63-.98.52 1.31.19 2.28.1 2.52.61.67.97 1.52.97 2.56 0 3.67-2.24 4.48-4.37 4.72.35.3.65.87.65 1.75v2.56c0 .25.17.55.66.46A9.6 9.6 0 0 0 12 2.4Z" /></svg>
       </button>
       <button
         class="activity-item"
@@ -918,8 +1217,34 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.3" /><path d="M12 2.5v2m0 15v2m9.5-9.5h-2m-15 0h-2m16.2-6.7-1.4 1.4M6.7 17.3l-1.4 1.4m13.4 0-1.4-1.4M6.7 6.7 5.3 5.3" /></svg>
       </button>
     </nav>
-    {#if showExplorer}
+    {#if showExplorer || showGitPanel || showGitHubPanel}
       <aside class="explorer-pane" style={`width:${explorerWidth}px`}>
+        {#if showGitPanel}
+          <SourceControl
+            {workspace}
+            refreshKey={gitRefreshKey}
+            onOpenGraph={() => (showGitGraph = true)}
+            onStatus={(status) => {
+              gitStatus = status;
+              if (workspace && status?.branch && workspace.gitBranch !== status.branch) {
+                workspace = { ...workspace, gitBranch: status.branch };
+              }
+            }}
+            onError={setError}
+          />
+        {:else if showGitHubPanel}
+          <GitHubPanel
+            {workspace}
+            {gitStatus}
+            onSignIn={signInToGitHub}
+            onNavigateFile={navigateGitHubComment}
+            onOpenTerminal={() => {
+              showBottom = true;
+              bottomTab = 'terminal';
+            }}
+            onError={setError}
+          />
+        {:else}
         <FileExplorer
           {workspace}
           selectedPath={activePath}
@@ -937,17 +1262,18 @@
           onOpenFile={openFile}
           onRenamePath={(oldPath, newPath) => {
             tabs = tabs.map((tab) => tab.path === oldPath ? { ...tab, path: newPath, name: newPath.split(/[\\/]/).at(-1) || tab.name } : tab);
-            if (activePath === oldPath) activePath = newPath;
+            if (activePath === oldPath) activatePath(newPath);
           }}
           onDeletePath={(path) => {
             tabs = tabs.filter((tab) => tab.path !== path && !tab.path?.startsWith(`${path}/`));
             problems = problems.filter((problem) => problem.path !== path && !problem.path.startsWith(`${path}/`));
-            if (activePath === path) activePath = tabs.at(-1)?.path || null;
+            if (activePath === path) activatePath(tabs.at(-1)?.path || null);
           }}
           onOpenWorkspace={chooseWorkspace}
           onOpenTerminal={startShellFor}
           onError={setError}
         />
+        {/if}
       </aside>
       <button
         type="button"
@@ -965,6 +1291,13 @@
     {/if}
 
     <section class="center-pane">
+      {#if showGitGraph}
+        <GitGraph
+          {workspace}
+          onBack={() => (showGitGraph = false)}
+          onError={setError}
+        />
+      {:else}
       <div class="editor-topbar">
         <div class="breadcrumb">
           <button onclick={() => void chooseWorkspace()}>{workspace?.name || 'Open a project'}</button>
@@ -981,7 +1314,7 @@
       <EditorTabs
         {tabs}
         {activePath}
-        onSelect={(path) => (activePath = path)}
+        onSelect={activatePath}
         onClose={closeTab}
       />
       {#if activeTab}
@@ -996,7 +1329,8 @@
             diagnosticBatch={problems}
             openDocuments={documentSnapshots}
             onChange={updateContent}
-              onCursor={updateCursor}
+            onDirty={markTabDirty}
+            onCursor={updateCursor}
               onProblems={() => {}}
               onApplyWorkspaceChanges={async (changes) => {
                 for (const [path, content] of changes) {
@@ -1038,6 +1372,7 @@
           </div>
         </div>
       {/if}
+      {/if}
       {#if showBottom}
         <button
           type="button"
@@ -1074,6 +1409,9 @@
               {workspace}
               group="terminal"
               active={showBottom}
+              fontSize={settings.terminalFontSize}
+              onFontSizeChange={(fontSize) =>
+                changePanelFontSize('terminal', fontSize - settings.terminalFontSize)}
               onSessions={(sessions) => (terminalSessions = sessions)}
               onError={setError}
             />
@@ -1136,6 +1474,9 @@
           group="agents"
           active={showAgents}
           requestedCwd={agentCwd || workspace?.root || null}
+          fontSize={settings.agentFontSize}
+          onFontSizeChange={(fontSize) =>
+            changePanelFontSize('agents', fontSize - settings.agentFontSize)}
           {agentKind}
           allowSharedWorkspace={allowSharedAgents}
           onSessions={(sessions) => (agentSessions = sessions)}
@@ -1149,7 +1490,15 @@
 
   <footer class="statusbar">
     <div class="status-left">
-      <span title={workspace?.gitBranch || ''}>{#if workspace?.gitBranch}⑂ {workspace.gitBranch}{:else}⑂ —{/if}</span>
+      <span title={gitStatus?.branch || workspace?.gitBranch || ''}>
+        {#if gitStatus?.detached}
+          ⑂ {(gitStatus.head || '').slice(0, 8)}
+        {:else if gitStatus?.branch || workspace?.gitBranch}
+          ⑂ {gitStatus?.branch || workspace?.gitBranch}
+        {:else}
+          ⑂ —
+        {/if}
+      </span>
       <span>Problems <b>{totalErrors} errors</b> <i>{totalWarnings} warnings</i></span>
     </div>
     <div class="status-right">

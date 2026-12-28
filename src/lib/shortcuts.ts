@@ -16,6 +16,30 @@ export type ShortcutAction =
   | 'stop-run';
 
 export type EditorShortcutAction = 'trigger-completion' | 'signature-help' | 'goto-definition' | 'quick-fix';
+export type FontZoomAction = 'increase-font' | 'decrease-font';
+
+export function fontZoomAction(
+  event: Pick<
+    KeyboardEvent,
+    'key' | 'code' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'
+  >,
+  platform = typeof navigator === 'undefined' ? '' : navigator.platform,
+): FontZoomAction | undefined {
+  const mac = /Mac|iPhone|iPad/.test(platform);
+  const primary = mac ? event.metaKey : event.ctrlKey;
+  if (!primary || event.altKey) return undefined;
+
+  if (
+    event.key === '+' ||
+    event.code === 'NumpadAdd' ||
+    (event.code === 'Equal' && event.shiftKey)
+  ) {
+    return 'increase-font';
+  }
+  if (event.key === '=' || event.key === 'Add') return 'increase-font';
+  if (event.key === '-' || event.code === 'NumpadSubtract') return 'decrease-font';
+  return undefined;
+}
 
 export function editorShortcutAction(
   event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey'>,

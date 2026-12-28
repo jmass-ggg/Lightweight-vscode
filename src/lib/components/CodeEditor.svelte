@@ -7,6 +7,7 @@
     RangeSet,
     StateEffect,
     StateField,
+    type Text,
   } from '@codemirror/state';
   import {
     bracketMatching,
@@ -30,7 +31,9 @@
     closeBracketsKeymap,
     CompletionContext,
     insertCompletionText,
+    nextSnippetField,
     pickedCompletion,
+    prevSnippetField,
     snippet,
     snippetCompletion,
     startCompletion,
@@ -60,7 +63,8 @@
   } from '@codemirror/lint';
   import { api } from '../api';
   import { lspLanguageForPath, loadLanguage } from '../languages';
-  import { lspPosition, offsetForPosition } from '../lsp';
+  import { completionItemsFromResponse, normalizeLspSnippet } from '../completion';
+  import { lspPositionForOffset } from '../lsp';
   import type {
     CursorPosition,
     EditorTab,
@@ -78,6 +82,7 @@
     diagnosticBatch = [],
     openDocuments = [],
     onChange = () => {},
+    onDirty = () => {},
     onCursor = () => {},
     onProblems = () => {},
     onApplyWorkspaceChanges = async () => {},
@@ -93,6 +98,7 @@
     diagnosticBatch?: ProblemItem[];
     openDocuments?: Array<[string, string]>;
     onChange?: (path: string | null, content: string) => void;
+    onDirty?: (path: string | null) => void;
     onCursor?: (path: string | null, cursor: number, position: CursorPosition) => void;
     onProblems?: (items: ProblemItem[]) => void;
     onApplyWorkspaceChanges?: (changes: Array<[string, string]>) => Promise<void>;
@@ -103,6 +109,13 @@
 
   let host: HTMLDivElement;
   let view = $state<EditorView | null>(null);
+  const typingProfileEnabled =
+    import.meta.env.DEV &&
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('profileTyping') === '1';
+  let typingProfileText = $state('');
+  let pendingTypingKeyAt = 0;
+  const typingProfileSamples: number[] = [];
   let activePath: string | null = null;
   let activeLanguage = '';
   let appliedContent = '';
@@ -115,6 +128,9 @@
   let diagnosticSignature = $state('');
   let signatureHelp = '';
   let signatureTimer: ReturnType<typeof setTimeout> | undefined;
+  let contentSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let contentSyncPending = false;
+  const contentSyncDelayMs = 180;
   let lspQueue: Promise<void> = Promise.resolve();
   let lspOpenTask: Promise<void> = Promise.resolve();
   let lspOpenPath = '';
@@ -314,19 +330,49 @@
     return EditorView.theme({ '&': { fontSize: `${fontSize}px` } });
   }
 
-  function positionFor(doc: string, offset: number): CursorPosition {
+  function lspPositionAt(doc: Text | string, offset: number) {
+    if (typeof doc === 'string') return lspPositionForOffset(doc, offset);
     const bounded = Math.max(0, Math.min(offset, doc.length));
-    const lines = doc.slice(0, bounded).split('\n');
-    return { line: lines.length, column: lines[lines.length - 1].length + 1 };
+    const line = doc.lineAt(bounded);
+    return { line: line.number - 1, character: bounded - line.from };
   }
 
-  function toLspPosition(doc: string, offset: number) {
-    const position = positionFor(doc, offset);
-    return lspPosition(position.line, position.column);
+  function offsetAt(doc: Text, position: { line: number; character: number }): number {
+    const line = doc.line(Math.max(1, Math.min(doc.lines, position.line + 1)));
+    return line.from + Math.max(0, Math.min(position.character, line.length));
   }
 
-  function toLspRange(doc: string, from: number, to: number): LspRange {
-    return { start: toLspPosition(doc, from), end: toLspPosition(doc, to) };
+  function positionFor(doc: Text | string, offset: number): CursorPosition {
+    const position = lspPositionAt(doc, offset);
+    return { line: position.line + 1, column: position.character + 1 };
+  }
+
+  function toLspPosition(doc: Text | string, offset: number) {
+    return lspPositionAt(doc, offset);
+  }
+
+  function toLspRange(doc: Text | string, from: number, to: number): LspRange {
+    return { start: lspPositionAt(doc, from), end: lspPositionAt(doc, to) };
+  }
+
+  function flushContentSync(): string | null {
+    if (contentSyncTimer) clearTimeout(contentSyncTimer);
+    contentSyncTimer = undefined;
+    if (!contentSyncPending || !view) return null;
+    contentSyncPending = false;
+    const content = view.state.doc.toString();
+    appliedContent = content;
+    onChange(activePath, content);
+    return content;
+  }
+
+  function scheduleContentSync() {
+    contentSyncPending = true;
+    if (contentSyncTimer) clearTimeout(contentSyncTimer);
+    contentSyncTimer = setTimeout(() => {
+      contentSyncTimer = undefined;
+      flushContentSync();
+    }, contentSyncDelayMs);
   }
 
   function markdownText(value: unknown): string {
@@ -374,26 +420,34 @@
       );
       try {
         if (!(await ensureLspReady(path, language))) return null;
+        await lspQueue;
+        if (
+          context.aborted ||
+          path !== activePath ||
+          language !== activeLanguage
+        ) {
+          return null;
+        }
         const response = await api.lspCompletion(
           language,
           path,
-          toLspPosition(context.state.doc.toString(), context.pos),
+          toLspPosition(context.state.doc, context.pos),
           requestToken,
           triggerCharacter,
         );
         if (context.aborted || path !== activePath || language !== activeLanguage) return null;
-        const list = Array.isArray(response)
-          ? response
-          : (response as { items?: unknown[] } | null)?.items || [];
+        const list = completionItemsFromResponse(response);
         const options = list.flatMap((raw) => {
-          if (!raw || typeof raw !== 'object') return [];
-          const item = raw as Record<string, unknown>;
+          const item = raw;
           const label = String(item.label || '');
           if (!label) return [];
           const textEdit = item.textEdit as
             | { range?: LspRange; insert?: LspRange; replace?: LspRange; newText?: string }
             | undefined;
-          const insertText = String(textEdit?.newText ?? item.insertText ?? label);
+          const rawInsertText = String(textEdit?.newText ?? item.insertText ?? label);
+          const insertTextFormat = Number(item.insertTextFormat || 1);
+          const insertText =
+            insertTextFormat === 2 ? normalizeLspSnippet(rawInsertText) : rawInsertText;
           const additionalTextEdits = Array.isArray(item.additionalTextEdits)
             ? item.additionalTextEdits as Array<{ range: LspRange; newText: string }>
             : [];
@@ -407,37 +461,69 @@
             type: completionKind(Number(item.kind)),
             info: documentation || undefined,
             boost: item.preselect === true ? 1 : undefined,
+            commitCharacters: Array.isArray(item.commitCharacters)
+              ? item.commitCharacters.filter(
+                  (character): character is string => typeof character === 'string',
+                )
+              : undefined,
           };
-          const insertTextFormat = Number(item.insertTextFormat || 1);
           if (insertTextFormat === 2) {
             completion = snippetCompletion(insertText, completion);
           }
           const editRange = textEdit?.replace || textEdit?.range || textEdit?.insert;
           if (editRange || additionalTextEdits.length) {
             completion.apply = (editor, selected, from, to) => {
-              const document = editor.state.doc.toString();
-              const start = editRange ? offsetForPosition(document, editRange.start) : from;
-              const end = editRange ? offsetForPosition(document, editRange.end) : to;
+              const document = editor.state.doc;
+              const start = editRange ? offsetAt(document, editRange.start) : from;
+              const end = editRange ? offsetAt(document, editRange.end) : to;
               const extraChanges = additionalTextEdits
                 .map((edit) => ({
-                  from: offsetForPosition(document, edit.range.start),
-                  to: offsetForPosition(document, edit.range.end),
+                  from: offsetAt(document, edit.range.start),
+                  to: offsetAt(document, edit.range.end),
                   insert: edit.newText,
                 }))
-                .filter((edit) => edit.from <= edit.to && (edit.to <= start || edit.from >= end));
-              const adjustedOffset = (offset: number) =>
-                offset + extraChanges
-                  .filter((edit) => edit.to <= offset)
-                  .reduce((shift, edit) => shift + edit.insert.length - (edit.to - edit.from), 0);
+                .filter((edit) => {
+                  if (edit.from > edit.to) return false;
+                  const overlapsPrimary = edit.from < end && start < edit.to;
+                  const collidesAtInsertion =
+                    start === end && edit.from === edit.to && edit.from === start;
+                  return !overlapsPrimary && !collidesAtInsertion;
+                })
+                .sort((left, right) => left.from - right.from || left.to - right.to)
+                .filter((edit, index, edits) => {
+                  const previous = edits[index - 1];
+                  if (!previous) return true;
+                  const overlapsPrevious = edit.from < previous.to;
+                  const collidesAtInsertion =
+                    edit.from === edit.to &&
+                    previous.from === previous.to &&
+                    edit.from === previous.from;
+                  return !overlapsPrevious && !collidesAtInsertion;
+                });
               if (insertTextFormat === 2) {
-                if (extraChanges.length) {
-                  editor.dispatch({
-                    changes: extraChanges
-                      .sort((left, right) => left.from - right.from)
-                      .map((edit) => ({ from: edit.from, to: edit.to, insert: edit.insert })),
-                  });
-                }
-                snippet(insertText)(editor, selected, adjustedOffset(start), adjustedOffset(end));
+                const snippetEditor = {
+                  state: editor.state,
+                  dispatch: (transaction: Parameters<typeof editor.dispatch>[0]) => {
+                    editor.dispatch(
+                      transaction,
+                      ...(extraChanges.length
+                        ? [{
+                            changes: extraChanges.map((edit) => ({
+                              from: edit.from,
+                              to: edit.to,
+                              insert: edit.insert,
+                            })),
+                          }]
+                        : []),
+                    );
+                  },
+                } as unknown as EditorView;
+                snippet(insertText)(
+                  snippetEditor,
+                  selected,
+                  start,
+                  end,
+                );
               } else {
                 if (extraChanges.length) {
                   const changes = [
@@ -453,7 +539,10 @@
                     annotations: pickedCompletion.of(selected),
                   });
                 } else {
-                  editor.dispatch(insertCompletionText(editor.state, insertText, start, end));
+                  editor.dispatch({
+                    ...insertCompletionText(editor.state, insertText, start, end),
+                    annotations: pickedCompletion.of(selected),
+                  });
                 }
               }
             };
@@ -463,7 +552,7 @@
           return [completion];
         });
         if (!options.length) return null;
-        return { from: word?.from ?? context.pos, options, validFor: /^[\w$.:<>-]*$/ };
+        return { from: word?.from ?? context.pos, options, filter: false };
       } catch (error) {
         if (!context.aborted) {
           onServerStatus(language, 'error', error instanceof Error ? error.message : String(error));
@@ -476,6 +565,8 @@
   function completionExtension(language: string) {
     return autocompletion({
       activateOnTyping: true,
+      activateOnTypingDelay: 35,
+      interactionDelay: 0,
       maxRenderedOptions: 80,
       override: language ? [lspCompletions()] : [],
     });
@@ -523,7 +614,7 @@
       const result = (await api.lspSignatureHelp(
         language,
         path,
-        toLspPosition(view.state.doc.toString(), view.state.selection.main.head),
+        toLspPosition(view.state.doc, view.state.selection.main.head),
       )) as {
         signatures?: Array<{ label?: string; documentation?: unknown }>;
         activeSignature?: number;
@@ -550,7 +641,7 @@
       const result = await api.lspDefinition(
         language,
         path,
-        toLspPosition(view.state.doc.toString(), view.state.selection.main.head),
+        toLspPosition(view.state.doc, view.state.selection.main.head),
       );
       const location = Array.isArray(result) ? result[0] : result;
       const value = location as {
@@ -580,7 +671,7 @@
       const response = await api.lspCodeActions(
         language,
         path,
-        toLspRange(view.state.doc.toString(), from, to),
+        toLspRange(view.state.doc, from, to),
         problem.lspDiagnostic ? [problem.lspDiagnostic] : [],
       );
       if (response.length) onQuickFix(problem, response);
@@ -591,15 +682,15 @@
 
   function installDiagnostics(items: ProblemItem[]) {
     if (!view) return;
-    const doc = view.state.doc.toString();
+    const doc = view.state.doc;
     const mapped: Diagnostic[] = items.map((problem) => {
-      const from = offsetForPosition(doc, {
+      const from = offsetAt(doc, {
         line: Math.max(0, problem.line - 1),
         character: Math.max(0, problem.column - 1),
       });
       const to = Math.max(
         from,
-        offsetForPosition(doc, {
+        offsetAt(doc, {
           line: Math.max(0, problem.endLine - 1),
           character: Math.max(0, problem.endColumn - 1),
         }),
@@ -696,7 +787,6 @@
           path,
           documentVersion,
           [{ range: toLspRange(synchronizedText, 0, synchronizedText.length), text: latestText }],
-          latestText,
         );
         synchronizedText = latestText;
       }
@@ -735,7 +825,7 @@
       const path = activePath;
       const language = activeLanguage;
       if (!(await ensureLspReady(path, language))) return null;
-      const result = (await api.lspHover(language, path, toLspPosition(editor.state.doc.toString(), pos))) as {
+      const result = (await api.lspHover(language, path, toLspPosition(editor.state.doc, pos))) as {
         contents?: unknown;
         range?: LspRange;
       };
@@ -747,9 +837,10 @@
           ? content.map((item) => typeof item === 'string' ? item : (item as { value?: string })?.value || '').join('\n')
           : (content as { value?: string } | undefined)?.value || '';
       if (!text) return null;
+      const doc = editor.state.doc;
       return {
-        pos: result.range ? offsetForPosition(editor.state.doc.toString(), result.range.start) : pos,
-        end: result.range ? offsetForPosition(editor.state.doc.toString(), result.range.end) : pos,
+        pos: result.range ? offsetAt(doc, result.range.start) : pos,
+        end: result.range ? offsetAt(doc, result.range.end) : pos,
         create() {
           const dom = document.createElement('div');
           dom.className = 'cm-lsp-hover';
@@ -763,7 +854,7 @@
   function notifyCursor() {
     if (!view) return;
     const head = view.state.selection.main.head;
-    onCursor(activePath, head, positionFor(view.state.doc.toString(), head));
+    onCursor(activePath, head, positionFor(view.state.doc, head));
   }
 
   function find() {
@@ -784,10 +875,14 @@
     if (!activeLanguage || problem.path !== activePath) return;
     if (!window.confirm('Apply this language server code action?')) return;
     try {
+      const currentContent = flushContentSync() ?? view?.state.doc.toString() ?? '';
+      const currentDocuments = openDocuments.map(([path, content]) =>
+        path === activePath ? [path, currentContent] as [string, string] : [path, content] as [string, string],
+      );
       const changes = await api.lspApplyCodeAction(
         activeLanguage,
         action,
-        openDocuments,
+        currentDocuments,
       );
       if (!changes.length) return;
       const otherChanges: Array<[string, string]> = [];
@@ -811,14 +906,14 @@
     endColumn = column + 1,
   ) {
     if (!view) return;
-    const doc = view.state.doc.toString();
-    const position = offsetForPosition(doc, {
+    const doc = view.state.doc;
+    const position = offsetAt(doc, {
       line: Math.max(0, line - 1),
       character: Math.max(0, column - 1),
     });
     const end = Math.max(
       position,
-      offsetForPosition(doc, {
+      offsetAt(doc, {
         line: Math.max(0, endLine - 1),
         character: Math.max(0, endColumn - 1),
       }),
@@ -839,17 +934,25 @@
     view?.focus();
   }
 
+  export function flushDocument(): { path: string | null; content: string; cursor: number } | null {
+    if (!view) return null;
+    const content = flushContentSync() ?? view.state.doc.toString();
+    const cursor = view.state.selection.main.head;
+    notifyCursor();
+    return { path: activePath, content, cursor };
+  }
+
   export function replaceInFile() {
     replace();
   }
 
   export async function requestQuickFix(problem: ProblemItem) {
     if (!view) return;
-    const from = offsetForPosition(view.state.doc.toString(), {
+    const from = offsetAt(view.state.doc, {
       line: problem.line - 1,
       character: problem.column - 1,
     });
-    const to = offsetForPosition(view.state.doc.toString(), {
+    const to = offsetAt(view.state.doc, {
       line: problem.endLine - 1,
       character: problem.endColumn - 1,
     });
@@ -860,12 +963,12 @@
     if (!view || !activePath || !activeLanguage) return;
     const head = view.state.selection.main.head;
     const current = latestDiagnostics.find((problem) => {
-      const doc = view!.state.doc.toString();
-      const from = offsetForPosition(doc, {
+      const doc = view!.state.doc;
+      const from = offsetAt(doc, {
         line: problem.line - 1,
         character: problem.column - 1,
       });
-      const to = offsetForPosition(doc, {
+      const to = offsetAt(doc, {
         line: problem.endLine - 1,
         character: problem.endColumn - 1,
       });
@@ -879,6 +982,7 @@
     const pathChanged = next.path !== activePath;
     const contentChangedExternally = !pathChanged && next.content !== appliedContent;
     if (!pathChanged && !contentChangedExternally) return;
+    if (pathChanged) flushContentSync();
     const oldPath = activePath;
     const oldLanguage = activeLanguage;
     if (oldPath && oldLanguage && pathChanged) {
@@ -886,13 +990,15 @@
     }
     activePath = next.path;
     activeLanguage = next.path ? lspLanguageForPath(next.path) || '' : '';
-    applyingExternalChange = pathChanged;
+    applyingExternalChange = true;
     documentVersion += 1;
     view.dispatch({
       changes: { from: 0, to: view.state.doc.length, insert: next.content },
       selection: { anchor: Math.min(next.cursor, next.content.length) },
     });
     applyingExternalChange = false;
+    appliedContent = next.content;
+    contentSyncPending = false;
     if (pathChanged) {
       view.dispatch(setDiagnostics(view.state, []));
       view.dispatch({ effects: lineDecorationEffect.of(Decoration.none) });
@@ -943,42 +1049,62 @@
           { key: 'Mod-Shift-Space', run: () => { void requestSignature(); return true; }, preventDefault: true },
           { key: 'F12', run: () => { void goToDefinition(); return true; } },
           { key: 'Mod-.', run: () => { void getActiveActions(); return true; } },
-          { key: 'Tab', run: acceptCompletion },
+          {
+            key: 'Tab',
+            run: (editor) =>
+              acceptCompletion(editor) ||
+              nextSnippetField(editor) ||
+              indentWithTab.run?.(editor) ||
+              false,
+          },
+          { key: 'Shift-Tab', run: prevSnippetField },
           { key: 'Mod-f', run: () => { find(); return true; } },
           { key: 'Mod-h', run: () => { replace(); return true; } },
           ...closeBracketsKeymap,
           ...foldKeymap,
           ...searchKeymap,
           ...historyKeymap,
-          indentWithTab,
           ...defaultKeymap,
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
-            const previous = appliedContent;
-            appliedContent = update.state.doc.toString();
-            if (!applyingExternalChange) onChange(activePath, appliedContent);
+            if (typingProfileEnabled && pendingTypingKeyAt) {
+              const startedAt = pendingTypingKeyAt;
+              pendingTypingKeyAt = 0;
+              requestAnimationFrame(() => {
+                typingProfileSamples.push(performance.now() - startedAt);
+                if (typingProfileSamples.length % 10 === 0) {
+                  const sorted = [...typingProfileSamples].sort((left, right) => left - right);
+                  const median = sorted[Math.floor(sorted.length * 0.5)] || 0;
+                  const p95 = sorted[Math.floor(sorted.length * 0.95)] || 0;
+                  typingProfileText =
+                    `keydown → next frame: median ${median.toFixed(1)} ms · p95 ${p95.toFixed(1)} ms · n=${sorted.length}`;
+                }
+              });
+            }
+            if (!applyingExternalChange) {
+              scheduleContentSync();
+              onDirty(activePath);
+            }
             if (!applyingExternalChange && activePath && activeLanguage) {
-              const changes: Array<{ range: LspRange; text: string }> = [];
+              const doc = update.startState.doc;
+              const changes: Array<{ from: number; range: LspRange; text: string }> = [];
               update.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
                 changes.push({
-                  range: toLspRange(previous, fromA, toA),
+                  from: fromA,
+                  range: toLspRange(doc, fromA, toA),
                   text: inserted.toString(),
                 });
               });
-              changes.sort((left, right) => {
-                const leftOffset = offsetForPosition(previous, left.range.start);
-                const rightOffset = offsetForPosition(previous, right.range.start);
-                return rightOffset - leftOffset;
-              });
+              changes.sort((left, right) => right.from - left.from);
               documentVersion += 1;
               if (!lspOpenPending) {
                 const path = activePath;
                 const language = activeLanguage;
                 const version = documentVersion;
-                const content = appliedContent;
+                const lspChanges = changes.map(({ range, text }) => ({ range, text }));
                 void enqueueLsp(() =>
-                  api.lspChangeDocument(language, path, version, changes, content),
+                  api.lspChangeDocument(language, path, version, lspChanges),
                 ).catch((error) =>
                   onServerStatus(language, 'error', error instanceof Error ? error.message : String(error)),
                 );
@@ -996,6 +1122,15 @@
         }),
       ],
     });
+    const profileKeydown = (event: KeyboardEvent) => {
+      if (
+        typingProfileEnabled &&
+        (event.key.length === 1 || event.key === 'Backspace' || event.key === 'Delete')
+      ) {
+        pendingTypingKeyAt = performance.now();
+      }
+    };
+    if (typingProfileEnabled) host.addEventListener('keydown', profileKeydown, true);
     view = new EditorView({ state, parent: host });
     if (activePath && activeLanguage) void openLsp(activePath, activeLanguage, file.content);
     void setLanguage(activePath);
@@ -1006,6 +1141,8 @@
       lspGeneration += 1;
       lspOpenPending = false;
       if (signatureTimer) clearTimeout(signatureTimer);
+      if (contentSyncTimer) clearTimeout(contentSyncTimer);
+      if (typingProfileEnabled) host.removeEventListener('keydown', profileKeydown, true);
       if (activePath && activeLanguage) closeLsp(activePath, activeLanguage);
       view?.destroy();
       view = null;
@@ -1054,8 +1191,22 @@
 </script>
 
 <div bind:this={host} class="code-editor" aria-label="Source code editor"></div>
+{#if typingProfileText}
+  <div class="typing-profile" aria-live="off">{typingProfileText}</div>
+{/if}
 
 <style>
+  .typing-profile {
+    position: fixed;
+    z-index: 1000;
+    top: 8px;
+    right: 12px;
+    padding: 5px 8px;
+    color: #fff;
+    background: #3b4150;
+    border-radius: 4px;
+    font: 12px/1.4 ui-monospace, monospace;
+  }
   :global(.cm-line.cm-line-has-error) { background: color-mix(in srgb, #f05d68 6%, transparent); }
   :global(.cm-line.cm-line-has-warning) { background: color-mix(in srgb, #e7b354 5%, transparent); }
   :global(.cm-line.cm-line-has-info) { background: color-mix(in srgb, #65aee8 4%, transparent); }

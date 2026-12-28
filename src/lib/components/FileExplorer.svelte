@@ -113,17 +113,17 @@
     }
   });
 
-  async function loadDirectory(path: string, append = false) {
+  async function loadDirectory(path: string, append = false, force = false) {
     const generation = directoryGeneration;
     const previous = directories[path];
-    if (previous?.loading) return;
+    if (previous?.loading && !force) return;
     const offset = append ? previous?.nextOffset ?? null : 0;
     if (offset === null) return;
     directories = {
       ...directories,
       [path]: {
-        entries: append ? previous?.entries ?? [] : [],
-        nextOffset: append ? previous?.nextOffset ?? null : null,
+        entries: previous?.entries ?? [],
+        nextOffset: previous?.nextOffset ?? null,
         loading: true,
       },
     };
@@ -147,7 +147,11 @@
       if (generation !== directoryGeneration) return;
       directories = {
         ...directories,
-        [path]: { entries: previous?.entries ?? [], nextOffset: null, loading: false },
+        [path]: {
+          entries: previous?.entries ?? [],
+          nextOffset: previous?.nextOffset ?? null,
+          loading: false,
+        },
       };
       onError(error instanceof Error ? error.message : 'Could not read this directory.');
     }
@@ -372,8 +376,13 @@
   async function refresh() {
     const paths = [...expanded].filter((path) => pathVisibleInExplorer(path));
     directoryGeneration += 1;
-    directories = {};
-    await Promise.all(paths.map((path) => loadDirectory(path)));
+    const retained: Record<string, CachedDirectory> = {};
+    for (const path of paths) {
+      const directory = directories[path];
+      if (directory) retained[path] = { ...directory, loading: false };
+    }
+    directories = retained;
+    await Promise.all(paths.map((path) => loadDirectory(path, false, true)));
   }
 
   function scheduleRefresh() {

@@ -259,7 +259,6 @@ impl LspManager {
         requested_path: &Path,
         version: i64,
         changes: Vec<LspTextChange>,
-        full_text: String,
     ) -> AppResult<()> {
         let language = normalize_language(language);
         let session = self.session_for(workspace, language)?;
@@ -274,8 +273,8 @@ impl LspManager {
                 "This language server document is closed.",
             )
         })?;
+        apply_lsp_changes(&mut document.text, &changes)?;
         document.version = version.max(document.version + 1);
-        document.text = full_text;
         let sent_version = document.version;
         let content_changes = if session.sync_kind.load(Ordering::Acquire) == SYNC_FULL {
             json!([{"text": document.text}])
@@ -958,10 +957,14 @@ fn initialize_params(root_uri: &Url) -> Value {
                     "contextSupport": true,
                     "completionItem": {
                         "snippetSupport": true,
+                        "insertReplaceSupport": true,
                         "documentationFormat": ["markdown", "plaintext"],
                         "deprecatedSupport": true,
                         "preselectSupport": true,
                         "resolveSupport": {"properties": ["documentation", "detail"]}
+                    },
+                    "completionList": {
+                        "itemDefaults": ["commitCharacters", "editRange", "insertTextFormat"]
                     }
                 },
                 "hover": {"dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"]},
@@ -1184,6 +1187,41 @@ fn byte_offset(text: &str, position: &LspPosition) -> usize {
         utf16_offset = next;
     }
     content_end
+}
+
+fn apply_lsp_changes(text: &mut String, changes: &[LspTextChange]) -> AppResult<()> {
+    let mut edits = changes
+        .iter()
+        .map(|change| {
+            (
+                byte_offset(text, &change.range.start),
+                byte_offset(text, &change.range.end),
+                change.text.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    edits.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+
+    let mut previous_start = text.len().saturating_add(1);
+    for (start, end, _) in &edits {
+        if start > end
+            || *end > text.len()
+            || !text.is_char_boundary(*start)
+            || !text.is_char_boundary(*end)
+            || *end > previous_start
+        {
+            return Err(AppError::new(
+                "LSP_CHANGE",
+                "Language server change contains an invalid or overlapping range.",
+            ));
+        }
+        previous_start = *start;
+    }
+
+    for (start, end, replacement) in edits {
+        text.replace_range(start..end, replacement);
+    }
+    Ok(())
 }
 
 fn write_message(writer: &mut impl Write, message: &Value) -> AppResult<()> {
@@ -1435,6 +1473,22 @@ mod tests {
     }
 
     #[test]
+    fn initialization_advertises_supported_completion_list_defaults() {
+        let root_uri = Url::parse("file:///workspace").expect("valid workspace URI");
+        let params = initialize_params(&root_uri);
+        let completion = &params["capabilities"]["textDocument"]["completion"];
+
+        assert_eq!(
+            completion["completionItem"]["insertReplaceSupport"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            completion["completionList"]["itemDefaults"],
+            json!(["commitCharacters", "editRange", "insertTextFormat"])
+        );
+    }
+
+    #[test]
     fn language_ids_remain_distinct_while_compatible_servers_are_shared() {
         assert_eq!(normalize_language("javascript"), "javascript");
         assert_eq!(normalize_language("html"), "html");
@@ -1539,5 +1593,48 @@ mod tests {
             ),
             11
         );
+    }
+
+    #[test]
+    fn applies_incremental_changes_without_requiring_a_full_document_copy() {
+        let change = |start, end, text: &str| LspTextChange {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: start,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: end,
+                },
+            },
+            text: text.to_owned(),
+        };
+        let mut document = "α😀x\r\nnext".to_owned();
+
+        apply_lsp_changes(&mut document, &[change(0, 1, "A"), change(3, 4, "y")]).unwrap();
+
+        assert_eq!(document, "A😀y\r\nnext");
+    }
+
+    #[test]
+    fn rejects_overlapping_incremental_changes_without_mutating_the_document() {
+        let change = |start, end| LspTextChange {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: start,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: end,
+                },
+            },
+            text: String::new(),
+        };
+        let mut document = "abcdef".to_owned();
+
+        assert!(apply_lsp_changes(&mut document, &[change(0, 4), change(2, 5)]).is_err());
+        assert_eq!(document, "abcdef");
     }
 }

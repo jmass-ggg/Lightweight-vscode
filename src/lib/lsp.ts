@@ -34,10 +34,25 @@ export function offsetForPosition(document: string, position: LspPosition): numb
     offset = nextNewline + 1;
   }
   const end = document.indexOf('\n', offset);
-  const lineEnd = end < 0 ? document.length : end;
+  const rawLineEnd = end < 0 ? document.length : end;
+  const lineEnd =
+    rawLineEnd > offset && document.charCodeAt(rawLineEnd - 1) === 13
+      ? rawLineEnd - 1
+      : rawLineEnd;
   const slice = document.slice(offset, lineEnd);
   const utf16Column = Math.max(0, position.character);
   return offset + Math.min(utf16Column, slice.length);
+}
+
+export function lspPositionForOffset(document: string, offset: number): LspPosition {
+  const bounded = Math.max(0, Math.min(offset, document.length));
+  const prefix = document.slice(0, bounded);
+  const lineStart = prefix.lastIndexOf('\n') + 1;
+  const lineText = prefix.slice(lineStart).replace(/\r$/, '');
+  return {
+    line: prefix.split('\n').length - 1,
+    character: lineText.length,
+  };
 }
 
 export function rangeForProblem(problem: ProblemItem): LspRange {

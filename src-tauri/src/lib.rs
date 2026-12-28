@@ -3,6 +3,8 @@ mod commands;
 mod compiler;
 mod errors;
 mod filesystem;
+mod git;
+mod github;
 mod lsp;
 mod metrics;
 mod process;
@@ -12,6 +14,7 @@ mod watcher;
 mod workspace;
 
 use agent::AgentCatalog;
+use github::GitHubManager;
 use lsp::LspManager;
 use process::RunManager;
 use settings::SettingsStore;
@@ -28,6 +31,7 @@ pub fn run() {
         .manage(TerminalManager::default())
         .manage(RunManager::default())
         .manage(LspManager::default())
+        .manage(GitHubManager::default())
         .manage(SettingsStore::default())
         .manage(AgentCatalog)
         .invoke_handler(tauri::generate_handler![
@@ -47,6 +51,27 @@ pub fn run() {
             commands::copy_entry,
             commands::move_entry,
             commands::reveal_in_file_manager,
+            commands::git_status,
+            commands::git_branches,
+            commands::git_tags,
+            commands::git_log_page,
+            commands::git_changed_files,
+            commands::git_commit_diff,
+            commands::git_working_diff,
+            commands::git_stage,
+            commands::git_unstage,
+            commands::git_commit,
+            commands::git_checkout_branch,
+            commands::git_create_branch,
+            commands::git_push,
+            commands::git_pull,
+            commands::git_fetch,
+            commands::github_accounts,
+            commands::github_repositories,
+            commands::github_pull_requests,
+            commands::github_pull_details,
+            commands::github_assigned_issues,
+            commands::github_reply_to_review_comment,
             commands::lsp_server_status,
             commands::lsp_open_document,
             commands::lsp_change_document,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { editorShortcutAction, shortcutAction } from './shortcuts';
+import { editorShortcutAction, fontZoomAction, shortcutAction } from './shortcuts';
 
 function key(
   value: string,
@@ -16,6 +16,33 @@ function key(
 }
 
 describe('application keyboard shortcuts', () => {
+  it('maps font zoom shortcuts across common keyboard layouts', () => {
+    expect(
+      fontZoomAction(
+        { ...key('+', { ctrlKey: true }), code: 'Equal' },
+        'Linux x86_64',
+      ),
+    ).toBe('increase-font');
+    expect(
+      fontZoomAction(
+        { ...key('=', { ctrlKey: true, shiftKey: true }), code: 'Equal' },
+        'Linux x86_64',
+      ),
+    ).toBe('increase-font');
+    expect(
+      fontZoomAction(
+        { ...key('-', { ctrlKey: true }), code: 'Minus' },
+        'Linux x86_64',
+      ),
+    ).toBe('decrease-font');
+    expect(
+      fontZoomAction(
+        { ...key('+', { metaKey: true }), code: 'NumpadAdd' },
+        'MacIntel',
+      ),
+    ).toBe('increase-font');
+  });
+
   it('maps the editor and panel shortcuts on Linux and Windows', () => {
     expect(shortcutAction(key('j', { ctrlKey: true }), 'Linux x86_64')).toBe('toggle-terminal');
     expect(shortcutAction(key('b', { ctrlKey: true }), 'Linux x86_64')).toBe('toggle-explorer');

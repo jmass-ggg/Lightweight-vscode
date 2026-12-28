@@ -7,16 +7,16 @@ Last updated: 2026-12-23
 Continue the existing Svelte, CodeMirror 6, Rust, and Tauri application as a small, reliable desktop IDE. Preserve working functionality and prioritize a verifiable v0.1 prototype before expanding later versions.
 
 Status markers: `[ ]` Pending · `[x]` Completed and verified · `[~]` Implemented but not fully verified · `[!]` Blocked.
-Older dated entries are historical snapshots; the latest validation in section 14 supersedes earlier blocker and test-count notes.
+Older dated entries are historical snapshots; the latest validation entry in section 14 supersedes earlier blocker and test-count notes.
 
 ## 2. Current project status
 
 - Current active version: v0.1 Basic desktop editor, following audit and stabilization.
 - The existing workbench, file explorer, CodeMirror editor, terminal, compiler/run manager, agent CLI sessions, and LSP integration are present in source. Their presence does not imply end-to-end verification.
-- The current workspace inventory contains the existing `src/` and `src-tauri/` application. A fresh `git status` attempt reports that this directory is not a Git repository; prior authorship and a change baseline cannot be recovered from Git.
-- Fresh frontend validation: Svelte check passes with 0 errors and 0 warnings; 13 tests pass; production build succeeds with an 872.93 kB entry-chunk warning and an ineffective dynamic-import warning.
-- Fresh Rust validation passes formatting, `cargo check --locked`, all 21 unit tests, and strict Clippy. The Tauri development app and optimized release executable both launch successfully on this host.
-- A release idle sample measured the native process plus its two WebKit child processes. No language server or agent process was active in the sample. A before-change baseline is unavailable because the workspace has no Git history or preserved pre-change executable.
+- The workspace is a Git repository at `474558e` (`added the project`). The current worktree contains LSP completion, editor zoom, autocomplete latency, Explorer stability, local Git operations, and the Git Graph view, with frontend and Rust coverage.
+- Fresh frontend validation: Svelte check passes with 0 errors and 0 warnings; 36 tests pass; production build succeeds with an 898.99 kB entry-chunk warning and an ineffective dynamic-import warning.
+- Fresh Rust validation passes formatting, all 28 unit tests, and strict Clippy. The Tauri development app launches with the Git Graph view open against a disposable multi-branch repository.
+- Local Git Phase 1 and Git Graph Phase 2 are implemented and tested. GitHub, lifecycle timeline, review integration, and isolated agent worktrees remain.
 - No screenshot artifact could be captured in this Wayland session. Direct X11 capture failed, and the desktop screenshot portal did not return a usable image.
 - `rust-analyzer` resolves to a rustup shim but is not installed in the active toolchain (`rust-analyzer --version` reports “Unknown binary”). `clangd`, `pyright-langserver`, and `typescript-language-server` are also unavailable on `PATH`.
 - The old `RangeSet` diagnostics do not reproduce: `CodeEditor.svelte` imports `RangeSet` as a runtime value and Svelte/TypeScript check passes.
@@ -24,11 +24,24 @@ Older dated entries are historical snapshots; the latest validation in section 1
 
 ## 3. Current active phase
 
-User-requested UI and core-functionality improvement phase (tracked in section 14). The previous v0.1 audit is retained as project history; its desktop-launch blocker must be rechecked because the app was launched during this session.
+Git Flow Tracker implementation (tracked below and in V05-02). Local Git and the interactive graph are in place; GitHub integration is next.
 
 ## 4. Next actionable task
 
-Stabilize the explorer and editor data paths, improve the workbench UI, then validate the native app and update this tracker with actual results, screenshots, performance measurements, and any remaining external-tool blockers.
+Implement GitHub account/repository selection and read-only PR, review, CI, merge, and assigned-issue views using the existing `gh` authentication store; then continue to lifecycle and worktree workflows.
+
+## Git Flow Tracker progress
+
+- Phase 1 — Local Git: [x] Repository discovery, status, staged/unstaged diffs, stage/unstage, commit, create/switch branches, push/pull/fetch, and ahead/behind counts are implemented through asynchronous Rust Git CLI commands. Existing Git credential helpers are used unchanged.
+- Phase 2 — Git Graph: [x] Paged commit history, parent edges, merge commits, current HEAD, local/remote branches, tags, unpushed commits, authors, timestamps, and selected-commit file diffs are implemented. The graph virtualizes visible rows and only draws graph marks for its visible range.
+- Phase 3 — GitHub: [ ] Multiple-account/repository selection, PRs, reviews, checks, merge status, assigned issues, and linked PRs.
+- Phase 4 — Lifecycle timeline: [ ] Local-to-merge stage computed from real Git and GitHub state.
+- Phase 5 — Review management: [ ] Editor navigation, thread state, replies, CI details, explicit agent handoff, and reviewable agent changes.
+- Phase 6 — Agent worktrees: [ ] Separate branches/worktrees, task and commit visibility, and PR association.
+- Phase 7 — Performance: [~] Git and graph requests run off the UI thread, the history is paged/virtualized, and GitHub will load on demand. Memory samples are recorded in section 9; a genuine desktop screenshot is blocked by this Wayland session.
+- The repository's configured GitHub remote is `jmass-ggg/lightweight-ide`; a read-only request found no pull requests on it. Local graph verification therefore uses `/tmp/lumen-git-flow-demo/workspace`, a disposable repository with branches, a two-parent merge, tags, a bare remote, ahead/behind commits, and changed files. GitHub end-to-end verification needs a repository that has real pull requests.
+- Screenshot capture attempts: ImageMagick X11 capture failed with `Resource temporarily unavailable`; the desktop screenshot portal returned cancellation without a file; GNOME Shell's screenshot D-Bus method returned `AccessDenied: Screenshot is not allowed`. No screenshot artifact is claimed.
+- Phase 1/2 verification: `npm run check` passes with 0 errors/warnings; all 36 frontend tests pass; all 28 Rust tests pass; strict Clippy and production build pass. The Rust Git tests cover stage/unstage/commit/branch switching, literal paths, a two-parent merge, rename detection, and push/fetch/fast-forward pull against a temporary bare remote.
 
 ## 5. Audit and stabilization checklist
 
@@ -398,8 +411,30 @@ This phase supersedes the earlier scope limit above. Mark work complete only aft
   - `cargo build --locked --release`: passed; optimized binary is approximately 15 MiB.
 - Desktop launch: `npm run tauri -- dev` started the actual Tauri window; `src-tauri/target/release/lumen-editor` also started successfully and remains available for visual inspection.
 - Release idle measurement: 15-second `/proc` sample. Lumen native process: RSS 159.1 MiB, PSS 88.9 MiB, CPU 0.00% of one core. WebKitNetworkProcess: RSS 51.9 MiB, PSS 18.2 MiB, CPU 0.00%. WebKitWebProcess: RSS 163.8 MiB, PSS 102.0 MiB, CPU 0.00%. Combined: RSS 374.8 MiB and PSS 209.1 MiB. No language-server, compiler, agent, or PTY child was active. This is a single idle sample, not a before/after comparison.
-- Metric interpretation: `src-tauri/src/metrics.rs` reads `/proc/self/status` `VmRSS`; it reports only the main native process. The prior approximately 185 MB indicator cannot represent total app memory including WebKit. No historical build or Git baseline is present for comparison.
+- Metric interpretation: `src-tauri/src/metrics.rs` reads `/proc/self/status` `VmRSS`; it reports only the main native process. The prior approximately 185 MB indicator cannot represent total app memory including WebKit. No comparable pre-change build/runtime sample has been recorded.
 - Language-server availability: `clangd`, `pyright-langserver`, and `typescript-language-server` are not on `PATH`. `rust-analyzer` resolves to the rustup shim, but `rust-analyzer --version` reports that the binary is absent from the active toolchain. Live completion and diagnostics remain unverified.
 - Screenshots: none produced. ImageMagick/X11 capture failed under Wayland, and the desktop screenshot portal did not provide a usable image. Desktop launch was verified independently of screenshot capture.
 - New issues discovered: Production JS entry chunk remains large; dynamic import of CodeMirror language is ineffective because dependent modules import it statically. No pre-change performance baseline or live language-server validation is available.
 - Remaining work: Capture desktop screenshots in an environment that permits screen capture; install/configure language servers and verify completions/diagnostics; exercise explorer, editor, terminal, and multiple-agent workflows interactively; obtain a comparable pre-change build for performance deltas.
+
+#### 2026-12-23 — LSP completion follow-up
+
+- Added completion-list defaults for edit ranges and inherited completion fields, normalized shorthand snippet tab stops and escaped literals, and mapped editor offsets to LSP UTF-16 positions with CRLF handling.
+- Completion acceptance tests cover C++, Rust, and Python text replacement with Tab/Enter, default edit ranges and commit characters, and TypeScript snippets with escaped literals and additional edits as a single undoable/redoable operation. Unit tests cover default ranges, insert/replace ranges, malformed response shapes, UTF-16 offsets, and CRLF.
+- `npm test`: passed, 6 files and 31 tests.
+- `npm run check`: passed, 0 errors and 0 warnings.
+- `npm run build`: passed; entry chunk is 874.26 kB (261.71 kB gzip), with large-chunk and ineffective-dynamic-import warnings.
+- From `src-tauri/`, `cargo fmt --all -- --check`, `cargo check --locked`, and `cargo clippy --locked --all-targets -- -D warnings`: passed.
+- From `src-tauri/`, `cargo test --locked`: passed, 22 tests.
+- Live completion and diagnostics remain unverified because usable language servers are unavailable on this host.
+
+#### 2026-12-23 — editor zoom, completion latency, and Explorer stability
+
+- Added Ctrl/Cmd `+` and `-` editor font shortcuts, clamped to the supported 9–32 px range, with debounced settings persistence.
+- Reduced CodeMirror's automatic completion activation delay to 35 ms.
+- Kept expanded directory rows in place while refreshing and made refresh supersede stale requests; added a regression test that checks existing file rows remain mounted during refresh.
+- Changed panel dragging to use pointer movement deltas so the Explorer divider does not jump on drag start.
+- `npm test`: passed, 7 files and 33 tests.
+- `npm run check`: passed, 0 errors and 0 warnings.
+- `npm run build`: passed; entry chunk is 874.96 kB (261.99 kB gzip), with large-chunk and ineffective-dynamic-import warnings.
+- Live autocomplete response time remains unmeasured because no language server is installed on this host.

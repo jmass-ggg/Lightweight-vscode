@@ -16,6 +16,8 @@
     group = 'terminal',
     active = true,
     requestedCwd = null,
+    fontSize = 12,
+    onFontSizeChange = () => {},
     agentKind = $bindable('claude'),
     allowSharedWorkspace = $bindable(false),
     onSessions = () => {},
@@ -27,6 +29,8 @@
     group?: 'terminal' | 'agents';
     active?: boolean;
     requestedCwd?: string | null;
+    fontSize?: number;
+    onFontSizeChange?: (fontSize: number) => void;
     agentKind?: string;
     allowSharedWorkspace?: boolean;
     onSessions?: (items: TerminalSession[]) => void;
@@ -216,7 +220,7 @@
       cursorBlink: true,
       convertEol: false,
       fontFamily: '"JetBrains Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace',
-      fontSize: 12,
+      fontSize,
       scrollback: 3000,
       theme: {
         background: '#171a1f',
@@ -307,6 +311,18 @@
   $effect(() => {
     if (active) requestAnimationFrame(() => resize());
   });
+
+  $effect(() => {
+    const nextFontSize = fontSize;
+    if (terminal && terminal.options.fontSize !== nextFontSize) {
+      terminal.options.fontSize = nextFontSize;
+      resize();
+    }
+  });
+
+  function changeFontSize(amount: number) {
+    onFontSizeChange(Math.max(8, Math.min(32, fontSize + amount)));
+  }
 </script>
 
 <section class="terminal-view">
@@ -333,6 +349,21 @@
       </select>
     {/if}
     <button class="terminal-add" title={group === 'agents' ? 'New agent session' : 'New terminal'} aria-label={group === 'agents' ? 'New agent session' : 'New terminal'} disabled={loading} onclick={() => void createSession()}>＋</button>
+    <div class="terminal-zoom" aria-label={group === 'agents' ? 'Agent output zoom' : 'Terminal zoom'}>
+      <button
+        title={`Zoom out ${group === 'agents' ? 'agent output' : 'terminal'}`}
+        aria-label={`Zoom out ${group === 'agents' ? 'agent output' : 'terminal'}`}
+        disabled={fontSize <= 8}
+        onclick={() => changeFontSize(-1)}
+      >A−</button>
+      <span>{fontSize}px</span>
+      <button
+        title={`Zoom in ${group === 'agents' ? 'agent output' : 'terminal'}`}
+        aria-label={`Zoom in ${group === 'agents' ? 'agent output' : 'terminal'}`}
+        disabled={fontSize >= 32}
+        onclick={() => changeFontSize(1)}
+      >A+</button>
+    </div>
     {#if current}
       <button class="terminal-add" title="Clear terminal" aria-label="Clear terminal" onclick={() => void clear()}>⌫</button>
       {#if current.state === 'running'}
